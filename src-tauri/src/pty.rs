@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::{
+    health::{self, HealthCheck},
     preset::{PresetCommand, PresetScript},
     shells::{resolve_shell, ShellKind},
 };
@@ -139,7 +140,7 @@ struct SessionHandle {
     /// Set by `close()` — distinguishes user-initiated kills from natural
     /// exits in the emitted exit status.
     killed: AtomicBool,
-    health_check_url: Option<String>,
+    health_check: Option<Arc<HealthCheck>>,
 }
 
 #[derive(Clone, Default)]
@@ -164,8 +165,6 @@ struct ManagerInner {
     sessions: Mutex<HashMap<String, Arc<SessionHandle>>>,
     /// Last emitted ports per session, to suppress unchanged polls.
     ports: Mutex<HashMap<String, Vec<u16>>>,
-    /// Last health state per session.
-    health_last: Mutex<HashMap<String, bool>>,
     /// Set once the user confirms the close-guard dialog; the next
     /// `CloseRequested` event is let through without interception.
     force_close: AtomicBool,
@@ -236,11 +235,13 @@ impl PtyManager {
         let (program, args) = resolve_shell(&spec.shell)?;
         let mut cmd = CommandBuilder::new(program);
         cmd.args(args);
-        if let Some(cwd) = spec.cwd.as_deref() {
-            let dir = std::path::Path::new(cwd);
-            if dir.is_dir() {
-                cmd.cwd(dir);
-            }
+        let cwd = spec
+            .cwd
+            .as_deref()
+            .map(std::path::Path::new)
+            .filter(|dir| dir.is_dir());
+        if let Some(dir) = cwd {
+            cmd.cwd(dir);
         }
         cmd.env("AEMETH_APP", spec.name.as_str());
         // User-configured environment variables.
@@ -301,8 +302,13 @@ impl PtyManager {
             started_at,
             alive: AtomicBool::new(true),
             killed: AtomicBool::new(false),
-            health_check_url: spec.health_check_url.clone(),
+            health_check: spec
+                .health_check_url
+                .as_deref()
+                .filter(|url| !url.is_empty())
+                .map(|url| Arc::new(HealthCheck::new(&session_id, &spec.app_id, url, cwd))),
         });
+        let health_check = handle.health_check.clone();
         self.inner
             .sessions
             .lock()
@@ -385,66 +391,18 @@ impl PtyManager {
         }
 
         self.ensure_ports_ticker(app);
-        self.ensure_health_ticker(app);
 
         // Kick off an immediate health check for this session in the background.
-        if let Some(ref url) = spec.health_check_url {
+        if let Some(check) = health_check {
+            self.ensure_health_ticker(app);
             let app_handle = app.clone();
-            let sid = session_id.clone();
-            let aid = spec.app_id.clone();
-            let url = url.clone();
-            let manager = self.clone();
             std::thread::Builder::new()
-                .name(format!("health-init-{sid}"))
-                .spawn(move || {
-                    let client = match reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(5))
-                        .danger_accept_invalid_certs(true)
-                        .build()
-                    {
-                        Ok(client) => client,
-                        Err(error) => {
-                            tracing::error!(
-                                %sid,
-                                %aid,
-                                %error,
-                                "failed to create initial health check client"
-                            );
-                            return;
-                        }
-                    };
-                    let ok = match client.get(&url).send() {
-                        Ok(response) => {
-                            let status = response.status();
-                            if !status.is_success() {
-                                tracing::warn!(
-                                    %sid,
-                                    %aid,
-                                    %status,
-                                    "initial health check returned an unhealthy status"
-                                );
-                            }
-                            status.is_success()
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                %sid,
-                                %aid,
-                                %error,
-                                "initial health check request failed"
-                            );
-                            false
-                        }
-                    };
-                    manager.inner.health_last.lock().insert(sid.clone(), ok);
-                    let _ = app_handle.emit(
-                        crate::health::EVENT_HEALTH,
-                        crate::health::HealthEvent {
-                            session_id: sid,
-                            app_id: aid,
-                            healthy: ok,
-                        },
-                    );
+                .name(format!("health-init-{session_id}"))
+                .spawn(move || match health::client() {
+                    Ok(client) => check.poll(&app_handle, &client),
+                    Err(error) => {
+                        tracing::error!(%error, "failed to create initial health check client")
+                    }
                 })?;
         }
 
@@ -841,11 +799,7 @@ impl PtyManager {
         let _ = std::thread::Builder::new()
             .name("health-check".into())
             .spawn(move || {
-                let client = match reqwest::blocking::Client::builder()
-                    .timeout(Duration::from_secs(5))
-                    .danger_accept_invalid_certs(true)
-                    .build()
-                {
+                let client = match health::client() {
                     Ok(client) => client,
                     Err(error) => {
                         tracing::error!(%error, "failed to create health check client");
@@ -853,33 +807,20 @@ impl PtyManager {
                     }
                 };
                 loop {
-                    std::thread::sleep(Duration::from_secs(15));
-                    crate::health::poll_sessions(
-                        &manager,
-                        &app,
-                        &client,
-                        &mut manager.inner.health_last.lock(),
-                    );
+                    std::thread::sleep(health::POLL_INTERVAL);
+                    let checks: Vec<_> = manager
+                        .inner
+                        .sessions
+                        .lock()
+                        .values()
+                        .filter_map(|session| session.health_check.clone())
+                        .collect();
+                    for check in checks {
+                        check.poll(&app, &client);
+                    }
                 }
             });
     }
-}
-
-/// Snapshot of sessions for the health ticker.
-pub fn sessions_snapshot(manager: &PtyManager) -> Vec<(String, String, String)> {
-    manager
-        .inner
-        .sessions
-        .lock()
-        .iter()
-        .map(|(id, h)| {
-            (
-                id.clone(),
-                h.app_id.clone(),
-                h.health_check_url.clone().unwrap_or_default(),
-            )
-        })
-        .collect()
 }
 
 fn process_start_time(pid: u32, earliest: u64) -> Option<u64> {
@@ -1242,7 +1183,7 @@ mod tests {
             started_at: 0,
             alive: AtomicBool::new(true),
             killed: AtomicBool::new(false),
-            health_check_url: None,
+            health_check: None,
         });
         manager
             .inner

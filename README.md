@@ -35,6 +35,10 @@ Running a microservice stack locally usually means juggling a dozen console wind
 
 Presets use the selected shell's script syntax; for example, CMD `for` loops use `%%i` for loop variables. Commands explicitly launched in the background still follow that shell's background behavior—run them in the foreground when later steps must wait.
 
+### Next.js development health checks
+
+When an App Router project reuses its Turbopack cache, requesting an API before the first page can trigger a [reload loop](https://github.com/vercel/next.js/issues/100251). Aemeth waits for the current dev server to compile a page before polling non-root paths on that server every 15 seconds. The health badge stays hidden while waiting. Set the working directory to the project root and use the host and port shown by the dev server.
+
 ## Two surfaces
 
 | Surface | Description |

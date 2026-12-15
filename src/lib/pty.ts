@@ -24,7 +24,7 @@ export interface PtyPortsPayload {
 export interface HealthPayload {
   sessionId: string;
   appId: string;
-  healthy: boolean;
+  healthy?: boolean;
 }
 
 export interface StartSpec {

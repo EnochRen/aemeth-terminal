@@ -61,7 +61,7 @@ export interface SessionStatus {
   killed?: boolean;
   /** TCP ports the session's process tree listens on (live-updated). */
   ports?: number[];
-  /** Whether the last health‑check passed (undefined = no check configured). */
+  /** Whether the last health check passed (undefined while deferred or unconfigured). */
   healthy?: boolean;
   /** Runtime duration in ms (set on exit for script-type apps). */
   durationMs?: number;

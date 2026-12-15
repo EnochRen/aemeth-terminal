@@ -5,7 +5,7 @@ const ipc = vi.hoisted(() => ({
   start: vi.fn(), close: vi.fn(), closeFast: vi.fn(),
   output: undefined as undefined | ((payload: { sessionId: string; data: string }) => void),
   exit: undefined as undefined | ((status: SessionStatus) => void),
-  health: undefined as undefined | ((status: { sessionId: string; appId: string; healthy: boolean }) => void),
+  health: undefined as undefined | ((status: { sessionId: string; appId: string; healthy?: boolean }) => void),
   stopError: undefined as undefined | ((status: { sessionId: string; appId: string; error: string }) => void),
 }));
 
@@ -247,6 +247,16 @@ describe("session lifecycle", () => {
     expect(current.status.healthy).toBeUndefined();
     ipc.health!({ sessionId: "new", appId: app.id, healthy: true });
     expect(current.status.healthy).toBe(true);
+  });
+
+  it("clears an outdated health result while the target waits for its first page", async () => {
+    const current = await registry.start(app);
+    const listener = vi.fn();
+    registry.onHealth(listener);
+    ipc.health!({ sessionId: "old", appId: app.id, healthy: false });
+    ipc.health!({ sessionId: "old", appId: app.id });
+    expect(current.status.healthy).toBeUndefined();
+    expect(listener).toHaveBeenLastCalledWith(app.id, undefined);
   });
 
   it("ignores retired session output and exit while the replacement starts", async () => {

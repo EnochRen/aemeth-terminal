@@ -280,7 +280,7 @@ function concatBytes(chunks: Uint8Array[]): Uint8Array {
 
 export type StatusListener = (appId: string, status: SessionStatus) => void;
 export type PortsListener = (appId: string, ports: number[]) => void;
-export type HealthListener = (appId: string, healthy: boolean) => void;
+export type HealthListener = (appId: string, healthy: boolean | undefined) => void;
 export type StopErrorListener = (appId: string, sessionId: string, error: string) => void;
 
 const MAX_EARLY_OUTPUT_BYTES = 1024 * 1024;
